@@ -1,12 +1,11 @@
-import { useState, useRef, useEffect, useLayoutEffect } from 'react';
-import type { PointerEvent } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import type { MouseEvent as ReactMouseEvent, PointerEvent } from 'react';
 
 import { Pagination } from '@sber-space-ui/react';
 import { Turn } from '@sber-space-ui/icons/24/Stroke/DesignTools';
 import { Remove, Plus } from '@sber-space-ui/icons/24/Stroke/UserInterface';
 
 import { ButtonIcon } from '@sber-space-ui/button';
-
 import {
   Container,
   ViewerContainer,
@@ -28,73 +27,101 @@ interface ImageLoadResult {
   image: HTMLImageElement | null;
 }
 
+interface Point {
+  x: number;
+  y: number;
+}
+
 interface ZoomAnchor {
-  xRatio: number;
-  yRatio: number;
-  viewportX: number;
-  viewportY: number;
+  image: Point;
+  viewport: Point;
+}
+
+interface View {
+  scale: number;
+  anchor: ZoomAnchor | null;
+}
+
+const FIT_SCALE = 1;
+const MAX_SCALE = 3;
+const MAX_BITMAP_DIMENSION = 4096;
+
+function captureZoomAnchor(container: HTMLDivElement, canvas: HTMLCanvasElement, point: Point): ZoomAnchor {
+  const viewport = container.getBoundingClientRect();
+  const image = canvas.getBoundingClientRect();
+
+  return {
+    image: {
+      x: (point.x - image.left) / image.width,
+      y: (point.y - image.top) / image.height,
+    },
+    viewport: { x: point.x - viewport.left, y: point.y - viewport.top },
+  };
+}
+
+function getPinchGeometry(pointers: Map<number, Point>) {
+  const [first, second] = pointers.values();
+  return {
+    center: { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 },
+    distance: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y)),
+  };
 }
 
 function PhotoViewer({ images = [] }: PhotoViewerProps) {
   const [currentIndex, setCurrentIndex] = useState(1);
   const [rotation, setRotation] = useState(0);
-  const [scale, setScale] = useState(1);
-  const [animatingScale, setAnimatingScale] = useState(1);
+  const [view, setView] = useState<View>({ scale: FIT_SCALE, anchor: null });
   const [imageResult, setImageResult] = useState<ImageLoadResult | null>(null);
-  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [isDragging, setIsDragging] = useState(false);
 
   const source = images[Math.max(0, currentIndex - 1)];
   const currentImage = imageResult?.source === source ? imageResult : null;
   const loadedImage = currentImage?.image;
+  const isZoomed = view.scale > FIT_SCALE;
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const animationRef = useRef<number | null>(null);
-  const isDraggingRef = useRef<boolean>(false);
-  const lastPosRef = useRef({ x: 0, y: 0 });
-  const wheelDeltaRef = useRef(0);
-  const wheelRafRef = useRef<number | null>(null);
-  const zoomAnchorRef = useRef<ZoomAnchor | null>(null);
+  const displayedScaleRef = useRef(FIT_SCALE);
+  const targetScaleRef = useRef(FIT_SCALE);
+  const activePointers = useRef(new Map<number, Point>());
+  const pointerTypeRef = useRef('');
+  const pinchRef = useRef<{ scale: number; distance: number; image: Point } | null>(null);
 
-  useLayoutEffect(() => {
-    const container = containerRef.current;
-    const anchor = zoomAnchorRef.current;
-    if (!container || !anchor || isDraggingRef.current) return;
+  const isRotated = Math.abs(rotation % 180) === 90;
+  const naturalWidth = loadedImage?.naturalWidth ?? 0;
+  const naturalHeight = loadedImage?.naturalHeight ?? 0;
+  const imageWidth = isRotated ? naturalHeight : naturalWidth;
+  const imageHeight = isRotated ? naturalWidth : naturalHeight;
+  const fit = imageWidth && imageHeight
+    ? Math.min(viewportSize.width / imageWidth, viewportSize.height / imageHeight)
+    : 0;
+  const displayWidth = imageWidth * fit * view.scale;
+  const displayHeight = imageHeight * fit * view.scale;
 
-    const { scrollWidth, scrollHeight } = container;
-
-    container.scrollLeft = anchor.xRatio * scrollWidth - anchor.viewportX;
-    container.scrollTop = anchor.yRatio * scrollHeight - anchor.viewportY;
-  }, [canvasSize.width, canvasSize.height]);
-
-  const captureZoomAnchor = (viewportX: number, viewportY: number): void => {
+  useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
-    const scrollWidth = container.scrollWidth || container.clientWidth;
-    const scrollHeigh = container.scrollHeight || container.clientHeight;
-
-    zoomAnchorRef.current = {
-      xRatio: (container.scrollLeft + viewportX) / scrollWidth,
-      yRatio: (container.scrollTop + viewportY) / scrollHeigh,
-      viewportX,
-      viewportY,
+    const measure = () => {
+      setViewportSize({ width: container.offsetWidth, height: container.offsetHeight });
     };
-  };
 
-  // Загрузка изображения
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container, { box: 'border-box' });
+    // eslint-disable-next-line consistent-return
+    return () => observer.disconnect();
+  }, []);
+
   useEffect(() => {
     if (!source) return;
 
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      setImageResult({ source, image: img });
-    };
-    img.onerror = () => {
-      setImageResult({ source, image: null });
-    };
+    img.onload = () => setImageResult({ source, image: img });
+    img.onerror = () => setImageResult({ source, image: null });
     img.src = source.startsWith('data:') ? source : `data:image/png;base64,${source}`;
 
     // eslint-disable-next-line consistent-return
@@ -104,218 +131,200 @@ function PhotoViewer({ images = [] }: PhotoViewerProps) {
     };
   }, [source]);
 
-  // Анимация scale
-  useEffect(() => {
-    const LERP_FACTOR = 0.25;
-    const EPSILON = 0.001;
-
-    const tick = () => {
-      setAnimatingScale((prev) => {
-        const diff = scale - prev;
-
-        if (Math.abs(diff) < EPSILON) {
-          animationRef.current = null;
-          return scale;
-        }
-
-        animationRef.current = requestAnimationFrame(tick);
-        return prev + diff * LERP_FACTOR;
-      });
-    };
-
-    if (animationRef.current) {
-      cancelAnimationFrame(animationRef.current);
-    }
-
-    animationRef.current = requestAnimationFrame(tick);
-
-    return () => {
-      if (animationRef.current) {
-        cancelAnimationFrame(animationRef.current);
-      }
-    };
-  }, [scale]);
-
-  // Отрисовка на canvas
-  useEffect(() => {
-    const preventContextMenu = (e: MouseEvent) => e.preventDefault();
-    if (!canvasRef.current || !loadedImage || !containerRef.current) return;
-
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    canvas.oncontextmenu = preventContextMenu;
+    if (!canvas || !loadedImage || !fit) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const container = containerRef.current.getBoundingClientRect();
+    // Gestures resize the existing bitmap instead of redrawing it on every move.
+    const pixelScale = Math.min(
+      1,
+      fit * MAX_SCALE * window.devicePixelRatio,
+      MAX_BITMAP_DIMENSION / Math.max(imageWidth, imageHeight),
+    );
+    canvas.width = Math.max(1, Math.ceil(imageWidth * pixelScale));
+    canvas.height = Math.max(1, Math.ceil(imageHeight * pixelScale));
 
-    // Определяем угол поворота в радианах
-    const rotationRad = (rotation * Math.PI) / 180;
-    const isRotated = Math.abs(rotation % 180) === 90;
-
-    // Размеры изображения с учётом поворота
-    let imgWidth = loadedImage.width;
-    let imgHeight = loadedImage.height;
-
-    if (isRotated) {
-      [imgWidth, imgHeight] = [imgHeight, imgWidth];
-    }
-
-    // Вычисляем размеры для fit в контейнер
-    const imgAspect = imgWidth / imgHeight;
-    const containerAspect = container.width / container.height;
-
-    let displayWidth;
-    let displayHeight;
-
-    if (imgAspect > containerAspect) {
-      displayWidth = container.width;
-      displayHeight = container.width / imgAspect;
-    } else {
-      displayHeight = container.height;
-      displayWidth = container.height * imgAspect;
-    }
-
-    // Применяем анимированный scale
-    displayWidth *= animatingScale;
-    displayHeight *= animatingScale;
-
-    // Сохраняем размеры для wrapper
-    setCanvasSize({ width: displayWidth, height: displayHeight });
-
-    // Устанавливаем размеры canvas
-    canvas.width = displayWidth;
-    canvas.height = displayHeight; // Вычисляем масштаб для отрисовки изображения на canvas
-    const scaleX = displayWidth / imgWidth;
-    const scaleY = displayHeight / imgHeight;
-    const drawScale = Math.min(scaleX, scaleY);
-
-    // Размеры изображения для отрисовки
-    const drawWidth = loadedImage.width * drawScale;
-    const drawHeight = loadedImage.height * drawScale;
-
-    // Очищаем canvas
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    // Сохраняем состояние контекста
-    ctx.save();
-
-    // Перемещаемся в центр canvas
+    const drawWidth = loadedImage.naturalWidth * pixelScale;
+    const drawHeight = loadedImage.naturalHeight * pixelScale;
     ctx.translate(canvas.width / 2, canvas.height / 2);
-
-    // Поворачиваем
-    ctx.rotate(rotationRad);
-
-    // Рисуем изображение масштабированным
+    ctx.rotate((rotation * Math.PI) / 180);
     ctx.drawImage(loadedImage, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+  }, [fit, imageWidth, imageHeight, loadedImage, rotation]);
 
-    // Восстанавливаем состояние контекста
-    ctx.restore();
-  }, [loadedImage, rotation, animatingScale]);
+  useLayoutEffect(() => {
+    displayedScaleRef.current = view.scale;
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas || !view.anchor) return;
+
+    const { image, viewport } = view.anchor;
+    const viewportRect = container.getBoundingClientRect();
+    const imageRect = canvas.getBoundingClientRect();
+    container.scrollLeft += imageRect.left - viewportRect.left + image.x * imageRect.width - viewport.x;
+    container.scrollTop += imageRect.top - viewportRect.top + image.y * imageRect.height - viewport.y;
+  }, [view]);
+
+  const stopZoomAnimation = useCallback(() => {
+    if (animationRef.current === null) return;
+    cancelAnimationFrame(animationRef.current);
+    animationRef.current = null;
+  }, []);
+
+  useEffect(() => stopZoomAnimation, [stopZoomAnimation]);
+
+  const zoomTo = useCallback((next: number, anchor: ZoomAnchor | null, animate: boolean) => {
+    const target = Math.min(MAX_SCALE, Math.max(FIT_SCALE, next));
+    stopZoomAnimation();
+    targetScaleRef.current = target;
+
+    if (!animate) {
+      setView({ scale: target, anchor });
+      return;
+    }
+
+    let displayedScale = displayedScaleRef.current;
+    if (displayedScale === target) return;
+    const tick = () => {
+      const diff = target - displayedScale;
+      const finished = Math.abs(diff) < 0.001;
+      displayedScale = finished ? target : displayedScale + diff * 0.25;
+      setView({ scale: displayedScale, anchor });
+      animationRef.current = finished ? null : requestAnimationFrame(tick);
+    };
+
+    animationRef.current = requestAnimationFrame(tick);
+  }, [stopZoomAnimation]);
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    const canvas = canvasRef.current;
+    if (!container || !canvas || !loadedImage) return;
 
+    let wheelFrame: number | null = null;
+    let wheelDelta = 0;
+    let point: Point;
     const flush = () => {
-      wheelRafRef.current = null;
-      const delta = wheelDeltaRef.current;
-      wheelDeltaRef.current = 0;
+      wheelFrame = null;
+      const delta = wheelDelta;
+      wheelDelta = 0;
+      if (!delta || activePointers.current.size || !canvas.clientWidth) return;
 
-      if (delta === 0) return;
-
-      const step = 0.15;
-      setScale((prev) => {
-        const next = delta < 0 ? prev + step : prev - step;
-        return Math.min(3, Math.max(1, next));
-      });
+      const step = delta < 0 ? 0.15 : -0.15;
+      zoomTo(targetScaleRef.current + step, captureZoomAnchor(container, canvas, point), true);
     };
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-
-      const rect = container.getBoundingClientRect();
-      captureZoomAnchor(e.clientX - rect.left, e.clientY - rect.top);
-
-      wheelDeltaRef.current += e.deltaY;
-
-      if (wheelRafRef.current == null) {
-        wheelRafRef.current = requestAnimationFrame(flush);
-      }
+      if (activePointers.current.size) return;
+      point = { x: e.clientX, y: e.clientY };
+      wheelDelta += e.deltaY;
+      if (wheelFrame === null) wheelFrame = requestAnimationFrame(flush);
     };
 
     container.addEventListener('wheel', handleWheel, { passive: false });
     // eslint-disable-next-line consistent-return
     return () => {
       container.removeEventListener('wheel', handleWheel);
-      if (wheelRafRef.current !== null) {
-        cancelAnimationFrame(wheelRafRef.current);
-      }
+      if (wheelFrame !== null) cancelAnimationFrame(wheelFrame);
     };
-  }, []);
+  }, [loadedImage, zoomTo]);
 
-  const handleRotate = (): void => {
+  const handleRotate = () => {
+    if (activePointers.current.size) return;
+    zoomTo(view.scale, null, false);
     setRotation((prev) => prev - 90);
   };
 
-  const handleZoomIn = (): void => {
-    setScale((prev) => Math.min(prev + 0.5, 3));
+  const zoomFromCenter = (step: number) => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas || !displayWidth || activePointers.current.size) return;
+
+    const rect = container.getBoundingClientRect();
+    const center = { x: rect.left + container.clientWidth / 2, y: rect.top + container.clientHeight / 2 };
+    zoomTo(targetScaleRef.current + step, captureZoomAnchor(container, canvas, center), true);
   };
 
-  const handleZoomOut = (): void => {
-    setScale((prev) => Math.max(prev - 0.5, 1));
+  const handleDoubleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas || !displayWidth || activePointers.current.size) return;
+
+    const anchor = captureZoomAnchor(e.currentTarget, canvas, { x: e.clientX, y: e.clientY });
+    zoomTo(targetScaleRef.current > FIT_SCALE ? FIT_SCALE : 2, anchor, true);
   };
 
-  const handleImageChange = (index: number): void => {
+  const handleImageChange = (index: number) => {
+    const container = containerRef.current;
+    for (const pointerId of activePointers.current.keys()) {
+      if (container?.hasPointerCapture(pointerId)) container.releasePointerCapture(pointerId);
+    }
+    activePointers.current.clear();
+    pinchRef.current = null;
+    setIsDragging(false);
+    zoomTo(FIT_SCALE, null, false);
     setCurrentIndex(index);
     setRotation(0);
-    setScale(1);
-    setAnimatingScale(1);
-    zoomAnchorRef.current = null;
   };
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (scale <= 1) return;
+    const canvas = canvasRef.current;
+    if (!canvas || !displayWidth || e.button !== 0) return;
 
-    const container = containerRef.current;
-    if (!container) return;
+    const pointers = activePointers.current;
+    const isTouch = e.pointerType === 'touch';
+    if (!isTouch && !isZoomed) return;
+    if (pointers.size && (!isTouch || pointerTypeRef.current !== 'touch' || pointers.size === 2)) return;
 
-    isDraggingRef.current = true;
-    setIsDragging(true);
-    lastPosRef.current = { x: e.clientX, y: e.clientY };
-    container.setPointerCapture?.(e.pointerId);
+    if (pointers.size === 0) {
+      stopZoomAnimation();
+      targetScaleRef.current = view.scale;
+      pointerTypeRef.current = e.pointerType;
+    }
+
+    const container = e.currentTarget;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    container.setPointerCapture(e.pointerId);
+
+    if (pointers.size === 2) {
+      const { center, distance } = getPinchGeometry(pointers);
+      pinchRef.current = {
+        scale: targetScaleRef.current,
+        distance,
+        image: captureZoomAnchor(container, canvas, center).image,
+      };
+    }
+    setIsDragging(isZoomed);
   };
 
   const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!isDraggingRef.current) return;
+    const pointers = activePointers.current;
+    const previous = pointers.get(e.pointerId);
+    if (!previous) return;
 
-    const container = containerRef.current;
-    if (!container) return;
+    const container = e.currentTarget;
+    const point = { x: e.clientX, y: e.clientY };
+    pointers.set(e.pointerId, point);
 
-    const dx = e.clientX - lastPosRef.current.x;
-    const dy = e.clientY - lastPosRef.current.y;
-
-    container.scrollLeft -= dx;
-    container.scrollTop -= dy;
-
-    lastPosRef.current = { x: e.clientX, y: e.clientY };
+    const pinch = pinchRef.current;
+    if (pinch) {
+      const { center, distance } = getPinchGeometry(pointers);
+      const rect = container.getBoundingClientRect();
+      zoomTo(pinch.scale * distance / pinch.distance, {
+        image: pinch.image,
+        viewport: { x: center.x - rect.left, y: center.y - rect.top },
+      }, false);
+    } else if (isZoomed) {
+      container.scrollLeft -= point.x - previous.x;
+      container.scrollTop -= point.y - previous.y;
+    }
   };
 
-  const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
-    if (!isDraggingRef.current) return;
-
-    isDraggingRef.current = false;
-    setIsDragging(false);
-
-    const container = containerRef.current;
-    if (!container) return;
-
-    if (container.hasPointerCapture(e.pointerId)) {
-      container.releasePointerCapture(e.pointerId);
-    }
-
-    if (container) {
-      captureZoomAnchor(container.clientWidth / 2, container.clientHeight / 2);
-    }
+  const handlePointerEnd = (e: PointerEvent<HTMLDivElement>) => {
+    if (!activePointers.current.delete(e.pointerId)) return;
+    pinchRef.current = null;
+    setIsDragging(isZoomed && activePointers.current.size === 1);
   };
 
   return (
@@ -326,17 +335,19 @@ function PhotoViewer({ images = [] }: PhotoViewerProps) {
             ref={containerRef}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
-            onPointerLeave={handlePointerUp}
-            onPointerUp={handlePointerUp}
-            $isZoomed={scale > 1}
+            onDoubleClick={handleDoubleClick}
+            onPointerUp={handlePointerEnd}
+            onPointerCancel={handlePointerEnd}
+            onLostPointerCapture={handlePointerEnd}
+            $isZoomed={isZoomed}
             $isDragging={isDragging}
           >
-            <ScrollWrapper $width={canvasSize.width} $height={canvasSize.height} $isZoomed={scale > 1}>
+            <ScrollWrapper $width={displayWidth} $height={displayHeight}>
               {currentImage?.image === null && <p role="alert">Браузер не смог открыть это изображение.</p>}
               <StyledCanvas
                 ref={canvasRef}
-                $isZoomed={scale > 1}
-                style={loadedImage ? undefined : { display: 'none' }}
+                onContextMenu={(e) => e.preventDefault()}
+                style={loadedImage ? { width: displayWidth, height: displayHeight } : { display: 'none' }}
               />
             </ScrollWrapper>
           </ViewerContainer>
@@ -362,7 +373,7 @@ function PhotoViewer({ images = [] }: PhotoViewerProps) {
               <ButtonIcon
                 variant="ghost"
                 aria-label="Увеличить изображение"
-                onClick={handleZoomIn}
+                onClick={() => zoomFromCenter(0.5)}
                 sx={{ borderRadius: '8px', backgroundColor: '#FFF' }}
               >
                 <Plus />
@@ -370,7 +381,7 @@ function PhotoViewer({ images = [] }: PhotoViewerProps) {
               <ButtonIcon
                 variant="ghost"
                 aria-label="Уменьшить изображение"
-                onClick={handleZoomOut}
+                onClick={() => zoomFromCenter(-0.5)}
                 sx={{ borderRadius: '8px', backgroundColor: '#FFF' }}
               >
                 <Remove />

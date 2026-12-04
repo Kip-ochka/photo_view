@@ -7,6 +7,11 @@ export const Container = styled.div`
   aspect-ratio: 376 / 546;
   border: 1px solid ${defaultTheme.palette.static.st.base.primary};
   border-radius: 16px;
+
+  @media (max-width: 700px), (pointer: coarse) and (max-width: 1024px) {
+    box-sizing: border-box;
+    width: 100%;
+  }
 `;
 
 export const ViewerWrapper = styled.div`
@@ -41,37 +46,32 @@ export const ViewerContainer = styled.div<ViewerContentProps>`
   background-color: #e5e5e5;
   border-radius: 16px 16px 0 0;
   overflow: auto;
+  overflow-anchor: none;
   display: block;
   scrollbar-width: thin;
 
   cursor: ${({ $isDragging, $isZoomed }) => getCursorStyle($isDragging, $isZoomed)};
-  touch-action: ${({ $isZoomed }) => ($isZoomed ? 'none' : 'auto')};
+  touch-action: none;
   user-select: none;
 `;
 
 interface ScrollWrapperProps {
   $width: number;
   $height: number;
-  $isZoomed: boolean;
 }
 
 export const ScrollWrapper = styled.div<ScrollWrapperProps>`
-  width: ${({ $isZoomed, $width }) => ($isZoomed ? `${$width}px` : '100%')};
-  height: ${({ $isZoomed, $height }) => ($isZoomed ? `${$height}px` : '100%')};
-  margin: auto;
-  position: relative;
+  width: ${({ $width }) => $width}px;
+  height: ${({ $height }) => $height}px;
+  min-width: 100%;
   min-height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
 `;
 
-interface StyledCanvasProps {
-  $isZoomed: boolean;
-}
-
-export const StyledCanvas = styled.canvas<StyledCanvasProps>`
-  ${({ $isZoomed }) => ($isZoomed ? '' : 'max-width: 100%; max-height: 100%;')}
+export const StyledCanvas = styled.canvas`
+  flex-shrink: 0;
   image-rendering: high-quality;
   display: block;
 `;
