@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node", "vite/client"],
+    "paths": {
+      "@sber-space-ui/react": ["./mocks/sber-space-ui/react.tsx"],
+      "@sber-space-ui/button": ["./mocks/sber-space-ui/button.tsx"],
+      "@sber-space-ui/icons/24/Stroke/DesignTools": ["./mocks/sber-space-ui/icons.tsx"],
+      "@sber-space-ui/icons/24/Stroke/UserInterface": ["./mocks/sber-space-ui/icons.tsx"]
+    }
+  },
+  "include": ["*.ts", "*.tsx", "mocks"]
+}
